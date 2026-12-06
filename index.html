@@ -1,0 +1,517 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Parking Lot Simulator</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0 auto;
+    max-width: 1200px;
+    padding: 24px 16px;
+    font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+    font-size: 15px;
+    line-height: 1.5;
+    background: #fff;
+    color: #222;
+  }
+  h1 { font-size: 22px; margin: 0 0 4px; font-weight: 600; }
+  h2 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
+  p.sub { margin: 0 0 16px; color: #666; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px; align-items: center; }
+  .toolbar label { font-size: 14px; display: flex; align-items: center; gap: 4px; margin-left: 6px; }
+  button, select {
+    font: inherit;
+    font-size: 14px;
+    padding: 5px 12px;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    background: #f7f7f7;
+    color: #222;
+    cursor: pointer;
+  }
+  button:hover, select:hover { background: #eee; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 24px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  canvas { display: block; width: 100%; height: auto; border: 1px solid #ddd; }
+  .side section { margin-bottom: 22px; }
+  table.stats { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  table.stats td { padding: 3px 0; border-bottom: 1px solid #eee; }
+  table.stats td:last-child { text-align: right; font-weight: 600; }
+  .sliders label { display: flex; justify-content: space-between; font-size: 14px; margin-top: 8px; }
+  .sliders input { width: 100%; }
+  .note { font-size: 13px; color: #666; margin-top: 6px; }
+  footer { color: #666; font-size: 13px; margin-top: 24px; border-top: 1px solid #eee; padding-top: 12px; }
+</style>
+</head>
+<body>
+<h1>Parking Lot Simulator</h1>
+<p class="sub">Self-driving cars find the open spot closest to the store, drive to it, and leave again without hitting each other.</p>
+
+<div class="toolbar">
+  <button id="playBtn" onclick="togglePlay()">Pause</button>
+  <select id="speedSel" title="Simulation speed">
+    <option value="1">1x speed</option>
+    <option value="2">2x speed</option>
+    <option value="4" selected>4x speed</option>
+    <option value="8">8x speed</option>
+  </select>
+  <select id="strategy" title="How cars choose a spot">
+    <option value="closest">Closest to the store</option>
+    <option value="first">First open spot</option>
+  </select>
+  <button onclick="reset()">Reset</button>
+  <label><input type="checkbox" id="showPaths" checked> Show routes</label>
+</div>
+
+<main>
+  <div><canvas id="lot" width="960" height="680"></canvas></div>
+
+  <div class="side">
+    <section>
+      <h2>Stats</h2>
+      <table class="stats">
+        <tr><td>Cars parked now</td><td id="sParked">0</td></tr>
+        <tr><td>Open spots</td><td id="sFree">0</td></tr>
+        <tr><td>Waiting at entrance</td><td id="sQueue">0</td></tr>
+        <tr><td>Cars served</td><td id="sServed">0</td></tr>
+        <tr><td>Average walk to door</td><td id="sWalk">-</td></tr>
+        <tr><td>Average time to park</td><td id="sTime">-</td></tr>
+        <tr><td>Collisions</td><td id="sCrash">0</td></tr>
+      </table>
+    </section>
+
+    <section class="sliders">
+      <h2>Settings</h2>
+      <label>Arrivals <span id="rateVal"></span></label>
+      <input type="range" id="rate" min="2" max="40" value="20" oninput="labels()">
+      <label>Average shopping time <span id="shopVal"></span></label>
+      <input type="range" id="shop" min="1" max="8" value="3" oninput="labels()">
+      <div class="note">Try a high arrival rate with long shopping trips to fill the lot, then switch strategies and compare.</div>
+    </section>
+  </div>
+</main>
+
+<footer>
+  When a car arrives it reserves an open spot, so two cars never head for the same one. If a closer spot opens up while it is still on the way, it switches.
+  Cars follow one-way aisles and brake for anything in their path. Before backing out or pulling onto the top road, a car checks for a gap and claims the space it needs; other cars wait for it.
+  One pixel is about 0.2 m.
+</footer>
+
+<script>
+  // ---------- Layout ----------
+  const W = 960, H = 680;
+  const AISLES = [150, 274, 398, 522, 646, 770];
+  const BOTTOM_Y = 615, TOP_Y = 125, STOP_Y = 160, LEFT_X = 50, ENTRY_X = 100;
+  const SPOT_YS = []; for (let y = 189; y <= 560; y += 26) SPOT_YS.push(y);
+  const DOOR = { x: 460, y: 92 };
+  const HALF_L = 11, HALF_W = 6;
+  const VMAX = 70, VTURN = 25, VREV = 15, ACC = 60, DEC = 150;
+  const DT = 1 / 60, PX_TO_M = 0.2;
+  const PALETTE = ['#2563eb', '#dc2626', '#16a34a', '#9333ea', '#ea580c', '#0891b2', '#4b5563', '#ca8a04', '#be185d', '#1e3a8a'];
+
+  const cv = document.getElementById('lot'), ctx = cv.getContext('2d');
+
+  // ---------- Paths ----------
+  // A path is a dense polyline (about 2 px between points). Corners are rounded and marked "slow".
+  class PathBuilder {
+    constructor(x, y) { this.x = [x]; this.y = [y]; this.slow = [false]; }
+    get lx() { return this.x[this.x.length - 1]; }
+    get ly() { return this.y[this.y.length - 1]; }
+    lineTo(x, y, slow = false) {
+      const x0 = this.lx, y0 = this.ly, n = Math.max(1, Math.ceil(Math.hypot(x - x0, y - y0) / 2));
+      for (let i = 1; i <= n; i++) { this.x.push(x0 + (x - x0) * i / n); this.y.push(y0 + (y - y0) * i / n); this.slow.push(slow); }
+      return this;
+    }
+    curveTo(cx, cy, x, y) {
+      const x0 = this.lx, y0 = this.ly;
+      const n = Math.max(2, Math.ceil((Math.hypot(cx - x0, cy - y0) + Math.hypot(x - cx, y - cy)) / 2));
+      for (let i = 1; i <= n; i++) {
+        const t = i / n, a = (1 - t) * (1 - t), b = 2 * (1 - t) * t, c = t * t;
+        this.x.push(a * x0 + b * cx + c * x); this.y.push(a * y0 + b * cy + c * y); this.slow.push(true);
+      }
+      return this;
+    }
+    // straight segments through the given points, with rounded corners
+    through(points, radius = 16) {
+      for (let k = 0; k < points.length; k++) {
+        const [px, py] = points[k];
+        if (k === points.length - 1) { this.lineTo(px, py); break; }
+        const [nx, ny] = points[k + 1], x0 = this.lx, y0 = this.ly;
+        const d1 = Math.hypot(px - x0, py - y0), d2 = Math.hypot(nx - px, ny - py);
+        if (d1 < 0.5) continue;
+        const r = Math.min(radius, d1 / 2, d2 / 2);
+        this.lineTo(px - (px - x0) / d1 * r, py - (py - y0) / d1 * r);
+        this.curveTo(px, py, px + (nx - px) / d2 * r, py + (ny - py) / d2 * r);
+      }
+      return this;
+    }
+    done(reverse = false) {
+      const s = [0];
+      for (let i = 1; i < this.x.length; i++) s.push(s[i - 1] + Math.hypot(this.x[i] - this.x[i - 1], this.y[i] - this.y[i - 1]));
+      return { x: this.x, y: this.y, slow: this.slow, s, len: s[s.length - 1], reverse };
+    }
+  }
+
+  // Route to a spot, starting from wherever the car is now
+  function routeToSpot(car, spot) {
+    const xa = AISLES[spot.aisle], approach = spot.y + 24;
+    const b = new PathBuilder(car.x, car.y);
+    if (car.y > BOTTOM_Y + 2) b.through([[ENTRY_X, BOTTOM_Y], [xa, BOTTOM_Y], [xa, approach]]);  // entrance road
+    else if (Math.abs(car.y - BOTTOM_Y) < 2) b.through([[xa, BOTTOM_Y], [xa, approach]]);       // bottom road
+    else b.lineTo(xa, approach);                                                                  // already in the aisle
+    b.curveTo(xa, spot.y, spot.x, spot.y);
+    return b.done();
+  }
+  const backOutPath = spot => new PathBuilder(spot.x, spot.y).curveTo(AISLES[spot.aisle], spot.y, AISLES[spot.aisle], spot.y + 26).done(true);
+  const toStopPath = car => new PathBuilder(car.x, car.y).lineTo(car.x, STOP_Y).done();
+  const exitPath = car => new PathBuilder(car.x, car.y).through([[car.x, TOP_Y], [LEFT_X, TOP_Y], [LEFT_X, H + 30]]).done();
+
+  // ---------- Spots ----------
+  let spots = [];
+  function makeSpots() {
+    spots = [];
+    AISLES.forEach((xa, aisle) => {
+      for (const side of [-1, 1]) for (const y of SPOT_YS) {
+        const x = xa + side * 40;
+        spots.push({
+          aisle, side, x, y, state: 'free', car: null,
+          walk: (Math.abs(x - DOOR.x) + (y - DOOR.y)) * PX_TO_M,
+          drive: (xa - ENTRY_X) + (BOTTOM_Y - y),
+        });
+      }
+    });
+  }
+  const scoreOf = spot => document.getElementById('strategy').value === 'closest' ? spot.walk : spot.drive;
+  function bestFreeSpot() {
+    let best = null;
+    for (const s of spots) if (s.state === 'free' && (!best || scoreOf(s) < scoreOf(best))) best = s;
+    return best;
+  }
+
+  // ---------- Geometry helpers ----------
+  function segDist(px, py, ax, ay, bx, by) {
+    const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+    const t = l2 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2)) : 0;
+    return Math.hypot(px - ax - dx * t, py - ay - dy * t);
+  }
+  // distance from a point to a car's body, modeled as a capsule
+  function bodyDist(px, py, c) {
+    const ex = Math.cos(c.h) * (HALF_L - HALF_W), ey = Math.sin(c.h) * (HALF_L - HALF_W);
+    return segDist(px, py, c.x - ex, c.y - ey, c.x + ex, c.y + ey) - HALF_W;
+  }
+  function corners(c) {
+    const cs = Math.cos(c.h), sn = Math.sin(c.h);
+    return [[1, 1], [1, -1], [-1, -1], [-1, 1]].map(([a, b]) => [c.x + cs * HALF_L * a - sn * HALF_W * b, c.y + sn * HALF_L * a + cs * HALF_W * b]);
+  }
+  function overlap(a, b) {
+    if (Math.abs(a.x - b.x) > 30 || Math.abs(a.y - b.y) > 30) return false;
+    const pa = corners(a), pb = corners(b);
+    for (const poly of [pa, pb]) for (let i = 0; i < 4; i++) {
+      const [x1, y1] = poly[i], [x2, y2] = poly[(i + 1) % 4], nx = y1 - y2, ny = x2 - x1;
+      let amin = Infinity, amax = -Infinity, bmin = Infinity, bmax = -Infinity;
+      for (const [x, y] of pa) { const d = x * nx + y * ny; amin = Math.min(amin, d); amax = Math.max(amax, d); }
+      for (const [x, y] of pb) { const d = x * nx + y * ny; bmin = Math.min(bmin, d); bmax = Math.max(bmax, d); }
+      if (amax < bmin - 0.01 || bmax < amin - 0.01) return false;
+    }
+    return true;
+  }
+
+  // ---------- Cars ----------
+  let cars = [], queue = [], time = 0, nextId = 1;
+  let served = 0, walkSum = 0, parkTimeSum = 0, parkedCount = 0, crashes = 0, touching = new Set();
+
+  class Car {
+    constructor(arrivedAt, spot) {
+      this.id = nextId++;
+      this.color = PALETTE[this.id % PALETTE.length];
+      this.arrivedAt = arrivedAt;
+      this.x = ENTRY_X; this.y = H + 20; this.h = -Math.PI / 2;
+      this.v = VMAX * 0.5;
+      this.claim = null; this.claimEnd = 0;
+      this.reserve(spot);
+      this.setPath(routeToSpot(this, spot), 'arriving');
+    }
+    reserve(spot) { this.spot = spot; spot.state = 'reserved'; spot.car = this; }
+    setPath(p, state) { this.path = p; this.s = 0; this.pi = 0; this.state = state; }
+    get moving() { return this.state === 'arriving' || this.state === 'backing' || this.state === 'toStop' || this.state === 'exiting'; }
+
+    pose() {
+      const p = this.path;
+      while (this.pi < p.len && this.pi < p.s.length - 2 && p.s[this.pi + 1] <= this.s) this.pi++;
+      const i = this.pi, j = Math.min(i + 1, p.x.length - 1);
+      const t = p.s[j] > p.s[i] ? (this.s - p.s[i]) / (p.s[j] - p.s[i]) : 0;
+      this.x = p.x[i] + (p.x[j] - p.x[i]) * t;
+      this.y = p.y[i] + (p.y[j] - p.y[i]) * t;
+      const a = j > i ? i : Math.max(0, i - 1), b = j > i ? j : i;
+      if (b > a) this.h = Math.atan2(p.y[b] - p.y[a], p.x[b] - p.x[a]) + (p.reverse ? Math.PI : 0);
+    }
+
+    // how far the car can go before reaching another car or someone else's claimed space
+    clearDistance() {
+      const p = this.path, look = HALF_L + this.v * this.v / (2 * DEC) + 18, r = look + 130;
+      const near = cars.filter(o => o !== this && Math.abs(o.x - this.x) < r && Math.abs(o.y - this.y) < r);
+      for (let i = this.pi; i < p.x.length; i += 2) {
+        const ahead = p.s[i] - this.s;
+        if (ahead < HALF_L) continue;
+        if (ahead > look) break;
+        const px = p.x[i], py = p.y[i];
+        for (const o of near) {
+          if (Math.abs(o.x - px) < 30 && Math.abs(o.y - py) < 30 && bodyDist(px, py, o) < HALF_W + 4) return ahead - HALF_L;
+          if (o.claim) for (let k = 0; k < o.claim.length; k += 2) {
+            if (Math.abs(o.claim[k] - px) < 16 && Math.hypot(o.claim[k] - px, o.claim[k + 1] - py) < 16) return ahead - HALF_L;
+          }
+        }
+      }
+      return Infinity;
+    }
+
+    step() {
+      const p = this.path;
+      if (this.moving) {
+        let vmax = this.state === 'backing' ? VREV : p.slow[this.pi] ? VTURN : VMAX;
+        // slow down ahead of corners
+        for (let i = this.pi; i < p.x.length && p.s[i] - this.s < 60; i += 3) {
+          if (p.slow[i]) { vmax = Math.min(vmax, Math.sqrt(VTURN * VTURN + 2 * DEC * Math.max(0, p.s[i] - this.s))); break; }
+        }
+        if (this.state !== 'exiting') vmax = Math.min(vmax, Math.sqrt(2 * DEC * Math.max(0, p.len - this.s)) + 2);
+        const free = this.clearDistance();
+        const allowed = free === Infinity ? Infinity : Math.sqrt(2 * DEC * Math.max(0, free - 3));
+        this.v = Math.min(this.v + ACC * DT, vmax, allowed);
+        if (free < 3) this.v = 0;
+        this.s = Math.min(this.s + this.v * DT, p.len);
+        this.pose();
+        this.updateClaim();
+        if (this.s >= p.len - 0.01) this.arrive();
+      } else if (this.state === 'parked') {
+        this.timer -= DT;
+        if (this.timer <= 0) this.state = 'waitBackOut';
+      } else if (this.state === 'waitBackOut') {
+        const bp = backOutPath(this.spot);
+        if (canClaim(this, bp, bp.x.length)) { this.setPath(bp, 'backing'); this.claimEnd = bp.x.length; this.v = 0; }
+      } else if (this.state === 'waitMerge') {
+        const ep = exitPath(this);
+        const end = ep.s.findIndex(s => s > (STOP_Y - TOP_Y) + 60);
+        if (canClaim(this, ep, end)) { this.setPath(ep, 'exiting'); this.claimEnd = end; }
+      }
+    }
+
+    updateClaim() {
+      if (this.claimEnd > this.pi) {
+        const p = this.path, c = [];
+        for (let i = this.pi; i < this.claimEnd; i += 2) c.push(p.x[i], p.y[i]);
+        this.claim = c;
+      } else { this.claim = null; this.claimEnd = 0; }
+    }
+
+    arrive() {
+      this.v = 0;
+      if (this.state === 'arriving') {
+        this.state = 'parked';
+        this.spot.state = 'occupied';
+        const avg = +document.getElementById('shop').value * 60;
+        this.timer = avg * (0.4 + Math.random() * 1.2);
+        parkedCount++; walkSum += this.spot.walk; parkTimeSum += time - this.arrivedAt;
+      } else if (this.state === 'backing') {
+        const spot = this.spot;
+        spot.state = 'free'; spot.car = null; this.spot = null;
+        this.claim = null; this.claimEnd = 0;
+        this.setPath(toStopPath(this), 'toStop');
+        spotFreed(spot);
+      } else if (this.state === 'toStop') {
+        this.state = 'waitMerge';
+      } else if (this.state === 'exiting') {
+        this.state = 'gone';
+        served++;
+      }
+    }
+  }
+
+  // A car may start a maneuver only if nobody is in the space, nobody has claimed it,
+  // and no moving car is about to drive through it.
+  function canClaim(car, path, endIdx) {
+    for (const o of cars) {
+      if (o === car || Math.abs(o.x - car.x) > 220 || Math.abs(o.y - car.y) > 220) continue;
+      for (let i = 0; i < endIdx; i += 3) {
+        const px = path.x[i], py = path.y[i];
+        if (Math.abs(o.x - px) < 60 && Math.abs(o.y - py) < 60 && bodyDist(px, py, o) < HALF_W + 4) return false;
+        if (o.claim) for (let k = 0; k < o.claim.length; k += 2) if (Math.hypot(o.claim[k] - px, o.claim[k + 1] - py) < 18) return false;
+        if (o.moving) {
+          // look along the other car's route; if it runs into this car first, it is waiting behind us
+          const op = o.path;
+          for (let j = o.pi; j < op.x.length && op.s[j] - o.s < 110; j += 3) {
+            if (op.s[j] - o.s > HALF_L && bodyDist(op.x[j], op.y[j], car) < HALF_W + 4) break;
+            if (Math.abs(op.x[j] - px) < 18 && Math.hypot(op.x[j] - px, op.y[j] - py) < 18) return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  // When a spot opens up, a car still on its way may switch to it if it is better and still reachable.
+  function spotFreed(spot) {
+    const xa = AISLES[spot.aisle];
+    let best = null;
+    for (const c of cars) {
+      if (c.state !== 'arriving' || c.path.slow[c.pi] || scoreOf(spot) >= scoreOf(c.spot) - 0.5) continue;
+      const onEntry = c.y > BOTTOM_Y + 2;
+      const onBottom = Math.abs(c.y - BOTTOM_Y) < 2 && c.x < xa - 30;
+      const inAisle = Math.abs(c.x - xa) < 1 && c.y > spot.y + 24 + 20;
+      if (!(onEntry || onBottom || inAisle)) continue;
+      if (!best || scoreOf(c.spot) > scoreOf(best.spot)) best = c;
+    }
+    if (!best) return;
+    const old = best.spot;
+    old.state = 'free'; old.car = null;
+    best.reserve(spot);
+    const v = best.v;
+    best.setPath(routeToSpot(best, spot), 'arriving');
+    best.v = v;
+    spotFreed(old);
+  }
+
+  // ---------- Simulation ----------
+  function admit() {
+    if (!queue.length) return;
+    const spot = bestFreeSpot();
+    if (!spot) return;
+    for (const o of cars) if (Math.abs(o.x - ENTRY_X) < 20 && o.y > H - 30) return;
+    cars.push(new Car(queue.shift(), spot));
+  }
+
+  function tick() {
+    time += DT;
+    if (Math.random() < +document.getElementById('rate').value / 60 * DT) queue.push(time);
+    admit();
+    for (const c of cars) c.step();
+    cars = cars.filter(c => c.state !== 'gone');
+    // count new collisions (should stay at zero)
+    for (let i = 0; i < cars.length; i++) for (let j = i + 1; j < cars.length; j++) {
+      if (Math.abs(cars[i].x - cars[j].x) > 30 || Math.abs(cars[i].y - cars[j].y) > 30) continue;
+      const key = cars[i].id * 1e6 + cars[j].id;
+      if (overlap(cars[i], cars[j])) { if (!touching.has(key)) { touching.add(key); crashes++; } }
+      else touching.delete(key);
+    }
+  }
+
+  // ---------- Drawing ----------
+  function arrow(x, y, ang) {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(ang);
+    ctx.strokeStyle = '#b5b5b5'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(-5, -5); ctx.lineTo(1, 0); ctx.lineTo(-5, 5); ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawLot() {
+    ctx.fillStyle = '#f4f4f2'; ctx.fillRect(0, 0, W, H);
+    // pavement
+    ctx.fillStyle = '#e3e3e3';
+    ctx.fillRect(LEFT_X - 18, TOP_Y - 18, AISLES[5] + 80 - (LEFT_X - 18), BOTTOM_Y + 18 - (TOP_Y - 18));
+    ctx.fillRect(LEFT_X - 18, TOP_Y, 36, H);
+    ctx.fillRect(ENTRY_X - 18, BOTTOM_Y, 36, H);
+    // store
+    ctx.fillStyle = '#d0d0d0'; ctx.strokeStyle = '#888'; ctx.lineWidth = 1;
+    ctx.fillRect(300, 16, 320, 76); ctx.strokeRect(300.5, 16.5, 320, 76);
+    ctx.fillStyle = '#444'; ctx.font = '600 16px -apple-system, Helvetica, Arial, sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('STORE', 460, 50);
+    ctx.fillStyle = '#555'; ctx.fillRect(DOOR.x - 16, 88, 32, 5);
+    // spot lines
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
+    for (const xa of AISLES) for (const side of [-1, 1]) {
+      const x0 = xa + side * 18, x1 = xa + side * 62;
+      for (const y of SPOT_YS) { ctx.beginPath(); ctx.moveTo(x0, y - 13); ctx.lineTo(x1, y - 13); ctx.stroke(); }
+      const yl = SPOT_YS[SPOT_YS.length - 1] + 13;
+      ctx.beginPath(); ctx.moveTo(x0, yl); ctx.lineTo(x1, yl); ctx.stroke();
+    }
+    // one-way arrows
+    for (const xa of AISLES) for (const y of [300, 470]) arrow(xa, y, -Math.PI / 2);
+    for (let x = 120; x < 780; x += 124) arrow(x + 62, TOP_Y, Math.PI);
+    for (let x = 140; x < 780; x += 124) arrow(x + 50, BOTTOM_Y, 0);
+    arrow(LEFT_X, 380, Math.PI / 2);
+    ctx.fillStyle = '#666'; ctx.font = '12px -apple-system, Helvetica, Arial, sans-serif';
+    ctx.fillText('EXIT', LEFT_X, H - 10); ctx.fillText('ENTER', ENTRY_X, H - 10);
+  }
+
+  function drawCar(c) {
+    ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(c.h);
+    ctx.fillStyle = c.color;
+    ctx.beginPath(); ctx.roundRect(-HALF_L, -HALF_W, HALF_L * 2, HALF_W * 2, 3); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.55)'; ctx.fillRect(3, -HALF_W + 2, 4, HALF_W * 2 - 4);
+    ctx.restore();
+  }
+
+  function draw() {
+    drawLot();
+    const showPaths = document.getElementById('showPaths').checked;
+    // reservations
+    ctx.setLineDash([4, 3]); ctx.lineWidth = 1.5;
+    for (const s of spots) if (s.state === 'reserved') {
+      ctx.strokeStyle = s.car.color; ctx.strokeRect(s.x - 20, s.y - 11, 40, 22);
+    }
+    ctx.setLineDash([]);
+    if (showPaths) {
+      for (const c of cars) {
+        if (c.state !== 'arriving') continue;
+        const p = c.path;
+        ctx.strokeStyle = c.color; ctx.globalAlpha = 0.45; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.moveTo(c.x, c.y);
+        for (let i = c.pi; i < p.x.length; i += 4) ctx.lineTo(p.x[i], p.y[i]);
+        ctx.lineTo(p.x[p.x.length - 1], p.y[p.y.length - 1]); ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+    }
+    for (const c of cars) drawCar(c);
+    // entrance queue / full sign
+    ctx.fillStyle = '#444'; ctx.font = '12px -apple-system, Helvetica, Arial, sans-serif'; ctx.textAlign = 'left';
+    if (queue.length) ctx.fillText(`${queue.length} waiting`, ENTRY_X + 24, H - 10);
+    if (!spots.some(s => s.state === 'free')) { ctx.fillStyle = '#dc2626'; ctx.fillText('LOT FULL', ENTRY_X + 24, H - 26); }
+  }
+
+  function updateStats() {
+    const set = (id, v) => document.getElementById(id).textContent = v;
+    set('sParked', cars.filter(c => c.state === 'parked' || c.state === 'waitBackOut').length);
+    set('sFree', spots.filter(s => s.state === 'free').length);
+    set('sQueue', queue.length);
+    set('sServed', served);
+    set('sWalk', parkedCount ? (walkSum / parkedCount).toFixed(1) + ' m' : '-');
+    set('sTime', parkedCount ? (parkTimeSum / parkedCount).toFixed(1) + ' s' : '-');
+    set('sCrash', crashes);
+  }
+
+  function labels() {
+    document.getElementById('rateVal').textContent = document.getElementById('rate').value + ' cars/min';
+    document.getElementById('shopVal').textContent = document.getElementById('shop').value + ' min';
+  }
+
+  function reset() {
+    makeSpots();
+    cars = []; queue = []; time = 0; nextId = 1;
+    served = 0; walkSum = 0; parkTimeSum = 0; parkedCount = 0; crashes = 0; touching = new Set();
+  }
+
+  let running = true, frame = 0;
+  function togglePlay() {
+    running = !running;
+    document.getElementById('playBtn').textContent = running ? 'Pause' : 'Play';
+  }
+  document.getElementById('strategy').addEventListener('change', reset);
+
+  function loop() {
+    if (running) {
+      const n = +document.getElementById('speedSel').value;
+      for (let i = 0; i < n; i++) tick();
+    }
+    draw();
+    if (frame++ % 6 === 0) updateStats();
+    requestAnimationFrame(loop);
+  }
+
+  labels();
+  reset();
+  loop();
+</script>
+</body>
+</html>
