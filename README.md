@@ -1,16 +1,16 @@
 # Parking Lot Simulator
 
-Self-driving cars arrive at a store parking lot, find the open spot closest to the door, park, and leave again without hitting each other.
+Self-driving cars arrive at a store parking lot, find the open spot closest to the door, drive to it, and later back out and leave, without hitting each other.
 
 Live demo: https://davidleedom-ai.github.io/parking-lot-sim/
 
 ## How it works
 
-- **Choosing a spot:** each arriving car reserves the best open spot, so two cars never head for the same one. "Closest to the store" minimizes walking distance; "First open spot" minimizes driving.
-- **Switching:** if a better spot opens up while a car is still on its way and can still reach it, the car switches.
-- **Driving:** aisles are one-way. Each car follows a planned route and brakes for any car in its path.
-- **Backing out and merging:** before backing out or pulling onto the top road, a car checks for a gap and claims the space it needs. Other cars wait until it is clear.
-- A collision counter checks every pair of cars each frame. It should stay at zero.
+- **Choosing a spot:** an arriving car reserves the best open spot, so two cars never head for the same one. If a closer spot opens up while it is still on the way and it can still reach it, it switches.
+- **Strategies:** "Closest to the store" minimizes walking distance. "First open spot" takes the first free spot along the route. Compare the average walk against the average time to park.
+- **Driving:** cars follow one-way aisles on smooth paths, slow down for turns, and brake for any car in their path.
+- **Maneuvers:** before backing out or pulling onto the top road, a car checks for a gap and claims the space it needs. Other cars wait for claimed space.
+- A collision counter checks every pair of cars for overlap. In testing it stays at zero.
 
 ## Running locally
 
